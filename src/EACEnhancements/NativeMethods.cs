@@ -63,11 +63,29 @@ namespace AudioDataPlugIn
         internal const uint WM_CHAR = 0x0102;
         internal const uint WM_IME_COMPOSITION = 0x010F;
         internal const int HTCAPTION = 2;
+        internal const int HTSYSMENU = 3;
+        internal const int HTVSCROLL = 7;
+        internal const int HTMINBUTTON = 8;
+        internal const int HTMAXBUTTON = 9;
+        internal const int HTCLOSE = 20;
+        internal const int HTHELP = 21;
         internal const int DWLP_DLGPROC = 4;
+        internal const int GWL_STYLE = -16;
+        internal const int WS_MAXIMIZEBOX = 0x00010000;
+        internal const int WS_MINIMIZEBOX = 0x00020000;
+        internal const int WS_SYSMENU = 0x00080000;
+        internal const uint STATE_SYSTEM_UNAVAILABLE = 0x00000001;
+        internal const uint STATE_SYSTEM_INVISIBLE = 0x00008000;
+        internal const uint WM_CONTEXTMENU = 0x007B;
         internal const uint WM_NCMOUSEMOVE = 0x00A0;
         internal const uint WM_NCLBUTTONDOWN = 0x00A1;
+        internal const uint WM_NCLBUTTONUP = 0x00A2;
+        internal const uint WM_NCLBUTTONDBLCLK = 0x00A3;
         internal const uint WM_NCRBUTTONDOWN = 0x00A4;
+        internal const uint WM_NCRBUTTONUP = 0x00A5;
+        internal const uint WM_NCRBUTTONDBLCLK = 0x00A6;
         internal const uint WM_LBUTTONUP = 0x0202;
+        internal const uint WM_RBUTTONUP = 0x0205;
         internal const uint WM_MOUSEMOVE = 0x0200;
         internal const uint WM_MBUTTONDBLCLK = 0x0209;
         internal const uint WM_MOUSEHOVER = 0x02A1;
@@ -89,7 +107,12 @@ namespace AudioDataPlugIn
         internal const int CBN_SELCHANGE = 1;
         internal const int EN_KILLFOCUS = 0x0200;
         internal const int EN_CHANGE = 0x0300;
+        internal const uint SC_MINIMIZE = 0xF020;
+        internal const uint SC_MAXIMIZE = 0xF030;
         internal const uint SC_CLOSE = 0xF060;
+        internal const uint SC_KEYMENU = 0xF100;
+        internal const uint SC_RESTORE = 0xF120;
+        internal const uint SC_CONTEXTHELP = 0xF180;
         internal const int IDCANCEL = 2;
         internal const uint VK_ESCAPE = 0x1B;
         internal const uint VK_SHIFT = 0x10;
@@ -131,6 +154,16 @@ namespace AudioDataPlugIn
             internal int Top;
             internal int Right;
             internal int Bottom;
+        }
+
+        // rgstate: 0 title bar, 1 reserved, 2 minimize, 3 maximize, 4 help, 5 close.
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct TITLEBARINFO
+        {
+            internal int Size;
+            internal RECT TitleBar;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 6)]
+            internal uint[] State;
         }
 
         [StructLayout(LayoutKind.Sequential)]
@@ -357,6 +390,16 @@ namespace AudioDataPlugIn
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]
         internal static extern bool IsWindowEnabled(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool IsZoomed(IntPtr hwnd);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        internal static extern bool GetTitleBarInfo(
+            IntPtr hwnd,
+            ref TITLEBARINFO info);
 
         [DllImport("user32.dll")]
         [return: MarshalAs(UnmanagedType.Bool)]

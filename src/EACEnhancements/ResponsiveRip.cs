@@ -631,10 +631,28 @@ namespace AudioDataPlugIn
 
 	private static void ReplayDeferredMessages(
 		uint threadId,
-		IEnumerable<NativeMethods.MSG> deferredMessages)
+		IList<NativeMethods.MSG> deferredMessages)
 	{
+		if (deferredMessages.Count == 0)
+			return;
+		Dictionary<IntPtr, bool> zoomState = new Dictionary<IntPtr, bool>();
+		int rewrittenClicks;
+		List<NativeMethods.MSG> replay = PrepareDeferredClicksForReplay(
+			deferredMessages,
+			delegate(IntPtr hwnd, int hitTest)
+			{
+				return ResolveCaptionCommand(hwnd, hitTest, zoomState);
+			},
+			ScreenToClientLParam,
+			out rewrittenClicks);
+		if (rewrittenClicks != 0)
+		{
+			Log(
+				"Replayed " + rewrittenClicks + " non-client click(s) held " +
+				"during a drive command as their window action.");
+		}
 		int failed = 0;
-		foreach (NativeMethods.MSG message in deferredMessages)
+		foreach (NativeMethods.MSG message in replay)
 		{
 			bool posted = message.hwnd != IntPtr.Zero
 				? NativeMethods.PostMessageW(
@@ -652,6 +670,332 @@ namespace AudioDataPlugIn
 		}
 		if (failed != 0)
 			Log("Could not replay " + failed + " deferred rip message(s).");
+	}
+
+	// A non-client press cannot be reposted as it was removed.  DefWindowProc
+	// answers WM_NCLBUTTONDOWN and WM_NCRBUTTONDOWN with a tracking loop that
+	// captures the mouse and waits for WM_LBUTTONUP or WM_RBUTTONUP.  The real
+	// release was held too, and because nothing had capture when this pump
+	// retrieved it, Windows delivered it as WM_NC*BUTTONUP, which those loops
+	// never see.  The caption button loops then wait for the next real click
+	// without dispatching anything else, which stalled the rip on a minimize
+	// click until the user clicked EAC again.  A posted release does end the
+	// loops, but the caption buttons and system menu test the live cursor
+	// position, so their action would be lost.  Replay each completed click as
+	// the action Windows would have taken for it; give any other non-client
+	// press a client-area release so its loop ends.  A press whose release was
+	// not held is reposted as is: the button is still down, and its real release
+	// arrives after the loop has captured the mouse.
+	//
+	// resolveCaptionCommand maps a caption button or system menu hit to the
+	// WM_SYSCOMMAND it stands for, or zero when that button is unavailable.
+	internal static List<NativeMethods.MSG> PrepareDeferredClicksForReplay(
+		IList<NativeMethods.MSG> messages,
+		Func<IntPtr, int, uint> resolveCaptionCommand,
+		Func<IntPtr, NativeMethods.POINT, IntPtr> screenToClientLParam,
+		out int rewrittenClicks)
+	{
+		rewrittenClicks = 0;
+		List<NativeMethods.MSG> result =
+			new List<NativeMethods.MSG>(messages.Count);
+		bool[] consumed = new bool[messages.Count];
+		Dictionary<IntPtr, uint> lastCommand = new Dictionary<IntPtr, uint>();
+		for (int i = 0; i < messages.Count; i++)
+		{
+			if (consumed[i])
+				continue;
+			NativeMethods.MSG press = messages[i];
+			MouseButton button = NonClientPressButton(press.message);
+			int releaseIndex = button == MouseButton.None
+				? -1
+				: FindHeldRelease(messages, consumed, i + 1, button);
+			if (releaseIndex < 0)
+			{
+				result.Add(press);
+				continue;
+			}
+			consumed[releaseIndex] = true;
+			NativeMethods.MSG release = messages[releaseIndex];
+			NativeMethods.POINT releasePoint = ReleaseScreenPoint(release);
+			int hitTest = (int)press.wParam.ToInt64();
+			bool releaseUsable =
+				release.message == NativeMethods.WM_LBUTTONUP &&
+				release.hwnd == press.hwnd;
+			if (button == MouseButton.Left &&
+				!IsCaptionButtonHit(hitTest) &&
+				releaseUsable)
+			{
+				// Already replayed once and held again by a later command.
+				result.Add(press);
+				result.Add(release);
+				continue;
+			}
+			rewrittenClicks++;
+			if (button == MouseButton.Right)
+			{
+				// DefWindowProc opens the system or scroll bar menu from the
+				// WM_CONTEXTMENU it sends for a non-client right click.
+				result.Add(CreateMessage(
+					press.hwnd,
+					NativeMethods.WM_CONTEXTMENU,
+					press.hwnd,
+					PackPoint(releasePoint.X, releasePoint.Y)));
+				continue;
+			}
+			if (!IsCaptionButtonHit(hitTest))
+			{
+				result.Add(press);
+				result.Add(CreateMessage(
+					press.hwnd,
+					NativeMethods.WM_LBUTTONUP,
+					IntPtr.Zero,
+					screenToClientLParam(press.hwnd, releasePoint)));
+				continue;
+			}
+			// Released off the button that was pressed: Windows cancels it.
+			if (release.message != NativeMethods.WM_NCLBUTTONUP ||
+				release.hwnd != press.hwnd ||
+				release.wParam != press.wParam)
+			{
+				continue;
+			}
+			uint command;
+			IntPtr commandLParam = press.lParam;
+			if (hitTest == NativeMethods.HTSYSMENU)
+			{
+				if (press.message == NativeMethods.WM_NCLBUTTONDBLCLK)
+				{
+					command = resolveCaptionCommand(
+						press.hwnd,
+						NativeMethods.HTCLOSE);
+				}
+				else if (IsSystemMenuDoubleClickNext(
+					messages,
+					consumed,
+					releaseIndex + 1,
+					press))
+				{
+					// The double click that follows closes the window
+					// rather than opening the menu.
+					continue;
+				}
+				else
+				{
+					command = resolveCaptionCommand(press.hwnd, hitTest);
+					// Alt+Space: open the menu without a live mouse press.
+					if (command == NativeMethods.SC_KEYMENU)
+						commandLParam = new IntPtr(' ');
+				}
+			}
+			else
+			{
+				command = resolveCaptionCommand(press.hwnd, hitTest);
+			}
+			if (command == 0)
+				continue;
+			// Repeated clicks on one button (a double click on close or
+			// minimize) collapse into one command; maximize alternates.
+			uint previous;
+			if (lastCommand.TryGetValue(press.hwnd, out previous) &&
+				previous == command)
+			{
+				continue;
+			}
+			lastCommand[press.hwnd] = command;
+			result.Add(CreateMessage(
+				press.hwnd,
+				NativeMethods.WM_SYSCOMMAND,
+				new IntPtr((int)command),
+				commandLParam));
+		}
+		return result;
+	}
+
+	private enum MouseButton
+	{
+		None,
+		Left,
+		Right
+	}
+
+	private static MouseButton NonClientPressButton(uint message)
+	{
+		if (message == NativeMethods.WM_NCLBUTTONDOWN ||
+			message == NativeMethods.WM_NCLBUTTONDBLCLK)
+		{
+			return MouseButton.Left;
+		}
+		if (message == NativeMethods.WM_NCRBUTTONDOWN ||
+			message == NativeMethods.WM_NCRBUTTONDBLCLK)
+		{
+			return MouseButton.Right;
+		}
+		return MouseButton.None;
+	}
+
+	private static bool IsRelease(uint message, MouseButton button)
+	{
+		return button == MouseButton.Left
+			? message == NativeMethods.WM_NCLBUTTONUP ||
+				message == NativeMethods.WM_LBUTTONUP
+			: message == NativeMethods.WM_NCRBUTTONUP ||
+				message == NativeMethods.WM_RBUTTONUP;
+	}
+
+	private static int FindHeldRelease(
+		IList<NativeMethods.MSG> messages,
+		bool[] consumed,
+		int start,
+		MouseButton button)
+	{
+		for (int i = start; i < messages.Count; i++)
+		{
+			if (consumed[i])
+				continue;
+			if (IsRelease(messages[i].message, button))
+				return i;
+			// Another press of the same button means this one's release was
+			// never seen; leave it unpaired rather than borrow the next one.
+			if (NonClientPressButton(messages[i].message) == button)
+				return -1;
+		}
+		return -1;
+	}
+
+	private static bool IsSystemMenuDoubleClickNext(
+		IList<NativeMethods.MSG> messages,
+		bool[] consumed,
+		int start,
+		NativeMethods.MSG press)
+	{
+		for (int i = start; i < messages.Count; i++)
+		{
+			if (consumed[i] ||
+				NonClientPressButton(messages[i].message) != MouseButton.Left)
+			{
+				continue;
+			}
+			return messages[i].message == NativeMethods.WM_NCLBUTTONDBLCLK &&
+				messages[i].hwnd == press.hwnd &&
+				messages[i].wParam == press.wParam;
+		}
+		return false;
+	}
+
+	private static bool IsCaptionButtonHit(int hitTest)
+	{
+		return hitTest == NativeMethods.HTMINBUTTON ||
+			hitTest == NativeMethods.HTMAXBUTTON ||
+			hitTest == NativeMethods.HTCLOSE ||
+			hitTest == NativeMethods.HTHELP ||
+			hitTest == NativeMethods.HTSYSMENU;
+	}
+
+	// Non-client mouse messages carry screen coordinates in lParam; client
+	// messages carry coordinates of their own window, so use the message point.
+	private static NativeMethods.POINT ReleaseScreenPoint(NativeMethods.MSG release)
+	{
+		if (release.message == NativeMethods.WM_NCLBUTTONUP ||
+			release.message == NativeMethods.WM_NCRBUTTONUP)
+		{
+			long value = release.lParam.ToInt64();
+			NativeMethods.POINT point = new NativeMethods.POINT();
+			point.X = (short)(value & 0xFFFF);
+			point.Y = (short)((value >> 16) & 0xFFFF);
+			return point;
+		}
+		return release.pt;
+	}
+
+	internal static IntPtr PackPoint(int x, int y)
+	{
+		return new IntPtr(unchecked(((short)y << 16) | (ushort)(short)x));
+	}
+
+	private static NativeMethods.MSG CreateMessage(
+		IntPtr hwnd,
+		uint message,
+		IntPtr wParam,
+		IntPtr lParam)
+	{
+		NativeMethods.MSG result = new NativeMethods.MSG();
+		result.hwnd = hwnd;
+		result.message = message;
+		result.wParam = wParam;
+		result.lParam = lParam;
+		return result;
+	}
+
+	private static IntPtr ScreenToClientLParam(
+		IntPtr hwnd,
+		NativeMethods.POINT point)
+	{
+		NativeMethods.ScreenToClient(hwnd, ref point);
+		return PackPoint(point.X, point.Y);
+	}
+
+	// Mirrors the checks DefWindowProc makes before acting on a caption button:
+	// the button must exist and be enabled.  zoomState carries the maximize
+	// button's state across one replay so a double click toggles twice.
+	internal static uint ResolveCaptionCommand(
+		IntPtr hwnd,
+		int hitTest,
+		Dictionary<IntPtr, bool> zoomState)
+	{
+		if (hwnd == IntPtr.Zero ||
+			!NativeMethods.IsWindow(hwnd) ||
+			!NativeMethods.IsWindowEnabled(hwnd))
+		{
+			return 0;
+		}
+		int style = NativeMethods.GetWindowLongW(hwnd, NativeMethods.GWL_STYLE);
+		if ((style & NativeMethods.WS_SYSMENU) == 0)
+			return 0;
+		switch (hitTest)
+		{
+		case NativeMethods.HTMINBUTTON:
+			return (style & NativeMethods.WS_MINIMIZEBOX) != 0 &&
+				IsTitleBarButtonAvailable(hwnd, 2)
+				? NativeMethods.SC_MINIMIZE
+				: 0u;
+		case NativeMethods.HTMAXBUTTON:
+		{
+			if ((style & NativeMethods.WS_MAXIMIZEBOX) == 0 ||
+				!IsTitleBarButtonAvailable(hwnd, 3))
+			{
+				return 0;
+			}
+			bool zoomed;
+			if (!zoomState.TryGetValue(hwnd, out zoomed))
+				zoomed = NativeMethods.IsZoomed(hwnd);
+			zoomState[hwnd] = !zoomed;
+			return zoomed ? NativeMethods.SC_RESTORE : NativeMethods.SC_MAXIMIZE;
+		}
+		case NativeMethods.HTHELP:
+			return IsTitleBarButtonAvailable(hwnd, 4)
+				? NativeMethods.SC_CONTEXTHELP
+				: 0u;
+		case NativeMethods.HTCLOSE:
+			return IsTitleBarButtonAvailable(hwnd, 5)
+				? NativeMethods.SC_CLOSE
+				: 0u;
+		case NativeMethods.HTSYSMENU:
+			return NativeMethods.SC_KEYMENU;
+		default:
+			return 0;
+		}
+	}
+
+	private static bool IsTitleBarButtonAvailable(IntPtr hwnd, int index)
+	{
+		NativeMethods.TITLEBARINFO info = new NativeMethods.TITLEBARINFO();
+		info.Size = Marshal.SizeOf(typeof(NativeMethods.TITLEBARINFO));
+		info.State = new uint[6];
+		if (!NativeMethods.GetTitleBarInfo(hwnd, ref info) || info.State == null)
+			return true;
+		return (info.State[index] &
+			(NativeMethods.STATE_SYSTEM_UNAVAILABLE |
+			 NativeMethods.STATE_SYSTEM_INVISIBLE)) == 0;
 	}
 
 	private static void WriteRelativeJump(IntPtr source, IntPtr destination, int patchLength)
