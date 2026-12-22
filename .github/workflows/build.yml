@@ -40,10 +40,12 @@ jobs:
         shell: powershell
         run: .\Scripts\Package.ps1
 
-      - name: Upload installer
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
           name: EACEnhancements-${{ github.sha }}
-          path: Artifacts/EACEnhancements-Setup.exe
+          path: |
+            Artifacts/EACEnhancements-Setup.exe
+            Artifacts/EACEnhancements.dll
           if-no-files-found: error
           retention-days: 30
